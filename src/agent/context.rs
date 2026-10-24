@@ -947,6 +947,7 @@ impl ContextManager {
             completion_note: None,
             pending_narration: self.pending_narration_note(),
             strategy_hint: self.strategy_hint(),
+            web_search_disabled: false,
         };
         report.total_chars = serde_json::to_string(&view)
             .map(|s| s.len())

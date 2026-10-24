@@ -38,6 +38,7 @@ pub mod tag {
     pub const SESSION_CANCELLED: &str = "SESSION.CANCELLED";
     pub const SESSION_INPUT_INJECTED: &str = "SESSION.INPUT_INJECTED";
     pub const SESSION_MODEL_SWAPPED: &str = "SESSION.MODEL_SWAPPED";
+    pub const SESSION_WEB_SEARCH_TOGGLED: &str = "SESSION.WEB_SEARCH_TOGGLED";
     // Assessment lifecycle.
     pub const ASSESSMENT_START: &str = "ASSESSMENT.START";
     pub const ASSESSMENT_FINISH: &str = "ASSESSMENT.FINISH";

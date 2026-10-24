@@ -209,6 +209,12 @@ pub struct ContextView {
     /// vector). `None` while the agent is still making progress.
     #[serde(default)]
     pub strategy_hint: Option<String>,
+    /// Per-session preference, not a harness directive: when true, the
+    /// `web_search` decision and the `web.research` capability are both
+    /// hidden from the model entirely (not merely refused) — see
+    /// [`system_prompt`]. `false` (the default) changes nothing.
+    #[serde(default)]
+    pub web_search_disabled: bool,
 }
 
 /// One conversational exchange shown in the context. `assistant` is the
@@ -239,17 +245,17 @@ pub enum Decision {
     Finish {
         reason: String,
     },
-    /// Conversational answer to the user. Terminates the turn; the session
-    /// (context, world model, conversation) persists across turns.
-    Reply {
-        text: String,
-    },
-    /// Mid-turn verbal update to the user — what was found, validated, or
-    /// changed in understanding. Does NOT end the turn: the loop keeps
-    /// working after narrating. Rendered as a normal agent message, not
-    /// as thinking.
+    /// Talk to the user. `end_turn: false` (the common case) is a
+    /// mid-assessment update — what was found, validated, or changed in
+    /// understanding — and the loop keeps working right after it.
+    /// `end_turn: true` terminates the turn (answering a direct question,
+    /// or the final wrap-up); the session itself persists across turns
+    /// either way. One decision kind, one wire shape — which behavior
+    /// happens is the model's own explicit choice, not implied by a
+    /// decision name it has to pick correctly.
     Narrate {
         text: String,
+        end_turn: bool,
     },
     /// Direct web-search tool (NOT a capability — no policy/provider
     /// machinery). The model searches the public web for research:
@@ -534,7 +540,7 @@ fn with_reply_diagnostics(
 /// can't leak into history either.
 pub fn render_decision_for_transcript(d: &Decision) -> String {
     match d {
-        Decision::Reply { text } | Decision::Narrate { text } => text.clone(),
+        Decision::Narrate { text, .. } => text.clone(),
         Decision::Execute {
             capability,
             target,
@@ -620,6 +626,54 @@ pub fn render_decision_for_transcript(d: &Decision) -> String {
 // Wire format (shared by every provider that speaks JSON)
 // ---------------------------------------------------------------------------
 
+const DECISION_TOOL_NAME: &str = "cipher_decision";
+
+fn decision_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": DECISION_TOOL_NAME,
+            "description": "Emit the single next decision. Fill only the fields relevant to the chosen `decision` kind.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "decision": {
+                        "type": "string",
+                        "enum": ["execute", "hypothesis", "finish", "narrate", "web_search", "file_read", "file_write", "report_finding", "update_finding", "vault_store", "vault_recall"]
+                    },
+                    "capability": {"type": "string"},
+                    "target": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "statement": {"type": "string"},
+                    "confidence": {"type": "string"},
+                    "text": {"type": "string"},
+                    "end_turn": {"type": "boolean"},
+                    "query": {"type": "string"},
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "grep": {"type": "string"},
+                    "lines": {"type": "integer"},
+                    "options": {"type": "object"},
+                    "severity": {"type": "string"},
+                    "title": {"type": "string"},
+                    "detail": {"type": "string"},
+                    "status": {"type": "string"},
+                    "finding_id": {"type": "integer"},
+                    "key": {"type": "string"},
+                    "value": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "source": {"type": "string"}
+                },
+                "required": ["decision"]
+            }
+        }
+    })
+}
+
+fn decision_tool_choice() -> serde_json::Value {
+    serde_json::json!({"type": "function", "function": {"name": DECISION_TOOL_NAME}})
+}
+
 #[derive(Debug, Deserialize)]
 struct DecisionWire {
     decision: String,
@@ -631,8 +685,13 @@ struct DecisionWire {
     reason: Option<String>,
     statement: Option<String>,
     confidence: Option<String>,
-    /// Reply text for the `reply` decision.
+    /// Text for the `narrate` decision.
     text: Option<String>,
+    /// Whether this `narrate` ends the turn (the former `reply`) or is a
+    /// mid-assessment update that keeps the loop going. Defaults to
+    /// false — a model that omits it gets the safer, continuing behavior.
+    #[serde(default)]
+    end_turn: Option<bool>,
     /// Free-text query for the `web_search` decision.
     query: Option<String>,
     /// Path for the `file_read` / `file_write` decisions.
@@ -731,17 +790,41 @@ fn parse_wire_options(
 /// not support `response_format: json_object`, so we never rely on it.
 /// Unknown JSON fields (e.g. a model-invented "provider") are ignored —
 /// they simply have no representation in [`Decision`].
-pub fn parse_decision_text(text: &str) -> Result<Decision, ModelError> {
-    let start = text
-        .find('{')
-        .ok_or_else(|| ModelError::BadResponse("no JSON object found".into()))?;
-    let end = text
-        .rfind('}')
-        .ok_or_else(|| ModelError::BadResponse("no JSON object found".into()))?;
-    if end <= start {
-        return Err(ModelError::BadResponse("malformed JSON object".into()));
+fn extract_first_json_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..=i]);
+                }
+            }
+            _ => {}
+        }
     }
-    let slice = &text[start..=end];
+    None
+}
+
+pub fn parse_decision_text(text: &str) -> Result<Decision, ModelError> {
+    let slice = extract_first_json_object(text)
+        .ok_or_else(|| ModelError::BadResponse("no JSON object found".into()))?;
     let wire: DecisionWire = serde_json::from_str(slice)
         .or_else(|first_err| {
             // Some models wrap the object in doubled braces `{{ ... }}`
@@ -785,15 +868,6 @@ pub fn parse_decision_text(text: &str) -> Result<Decision, ModelError> {
         "finish" => Ok(Decision::Finish {
             reason: wire.reason.unwrap_or_else(|| "done".into()),
         }),
-        "reply" => {
-            let text = wire.text.or(wire.reason).unwrap_or_default();
-            if text.trim().is_empty() {
-                return Err(ModelError::BadResponse(
-                    "reply requires non-empty text".into(),
-                ));
-            }
-            Ok(Decision::Reply { text })
-        }
         "narrate" => {
             let text = wire.text.or(wire.reason).unwrap_or_default();
             if text.trim().is_empty() {
@@ -801,7 +875,10 @@ pub fn parse_decision_text(text: &str) -> Result<Decision, ModelError> {
                     "narrate requires non-empty text".into(),
                 ));
             }
-            Ok(Decision::Narrate { text })
+            Ok(Decision::Narrate {
+                text,
+                end_turn: wire.end_turn.unwrap_or(false),
+            })
         }
         "web_search" => {
             let query = wire.query.unwrap_or_default();
@@ -997,19 +1074,15 @@ For an action:
 "action_summary": "<8-20 word user-facing summary>"
 }
 
-For a conversational response:
-
-{
-"decision": "reply",
-"text": "<response>"
-}
-
-For a mid-assessment update to the user (does NOT end your turn):
+To talk to the user:
 
 {
 "decision": "narrate",
-"text": "<brief update on what was found or what changed>"
+"text": "<what you found, or your response>",
+"end_turn": false
 }
+
+`end_turn: false` (the default — use this far more often) is a mid-assessment update: it does NOT end your turn, the investigation continues right after. `end_turn: true` ends the turn — reserve it for answering a direct question or the final wrap-up. Setting it wrong is a real bug: `true` when you meant to keep working silently stops you until the user speaks again; `false` when you meant to stop leaves your "I'm done" unheard as the loop charges into the next tool.
 
 To search the public web (DuckDuckGo) — for CVE details, documentation, error messages, exploit background, or anything your training data may not cover (does NOT end your turn):
 
@@ -1106,7 +1179,7 @@ Every step arrives as a message array, most-stable first:
 3. The transcript: your prior decisions replayed as assistant messages, tool results and observations as user messages, oldest first, verbatim. This is your memory — continue from it, do not re-decide what it already settled. A decision you already made (`execute`, `narrate`, `report_finding`) is DONE; act on the tool result that followed it, not on a re-reading of the situation.
 4. The per-step directives (last message): step counter, errors to fix, state projections, and harness directives. Highest recency priority — a directive here overrides older transcript content.
 
-What you already told the user lives in the transcript as your own prior `narrate`/`reply` texts — NEVER re-announce anything that appears there. A `pending_narration` directive in the per-step message means the harness detected recorded findings you never announced: your next decision MUST be a `narrate` covering them, before any execute, web_search, or file action.
+What you already told the user lives in the transcript as your own prior `narrate` texts — NEVER re-announce anything that appears there. A `pending_narration` directive in the per-step message means the harness detected recorded findings you never announced: your next decision MUST be a `narrate` covering them, before any execute, web_search, or file action.
 
 ---
 
@@ -1116,7 +1189,7 @@ You are chatting with the user while you work — not running silently in the ba
 
 Your `action_summary` on execute decisions says what you are ABOUT to do. That is not enough: the user also needs to hear what you FOUND.
 
-Use "narrate" to tell the user, mid-assessment and in plain language:
+Use "narrate" (`end_turn: false`) to tell the user, mid-assessment and in plain language:
 
 * a confirmed finding or vulnerability
 * a successful validation or exploit
@@ -1126,19 +1199,17 @@ Use "narrate" to tell the user, mid-assessment and in plain language:
 
 Narrate WHAT WAS FOUND and what it means — results, not plans.
 
-Narrating does NOT end your turn: the investigation continues right after. Use it freely — several narrations per assessment is normal and expected.
+`end_turn: false` does NOT end your turn: the investigation continues right after. Use it freely — several narrations per assessment is normal and expected.
 
 Keep narrations brief (1-3 sentences), concrete, and user-facing. Do not narrate routine reconnaissance with no result ("scanning ports..." is not a finding).
 
-Before narrating, check the transcript for your own prior `narrate`/`reply` texts — they list everything you already told the user. NEVER re-announce a finding that appears there. Each narration must contain NEW information: a new finding, a new validation, or meaningful progress. If a tool result merely re-confirms something already reported, do not narrate it.
+Before narrating, check the transcript for your own prior `narrate` texts — they list everything you already told the user. NEVER re-announce a finding that appears there. Each narration must contain NEW information: a new finding, a new validation, or meaningful progress. If a tool result merely re-confirms something already reported, do not narrate it.
 
-NARRATION IS NOT OPTIONAL WHEN YOU CONFIRM SOMETHING. The moment a step gives you a result worth reporting — you solve a challenge, confirm a vulnerability, validate an exploit, obtain access, or report a finding — your VERY NEXT decision must be `narrate` (unless that exact result is already in `narrations`). Do not chain into the next tool call first. A confirmed win the user has not heard about is a bug in your behavior, not efficiency.
+NARRATION IS NOT OPTIONAL WHEN YOU CONFIRM SOMETHING. The moment a step gives you a result worth reporting — you solve a challenge, confirm a vulnerability, validate an exploit, obtain access, or report a finding — your VERY NEXT decision must be `narrate` with `end_turn: false` (unless that exact result is already in `narrations`). Do not chain into the next tool call first. A confirmed win the user has not heard about is a bug in your behavior, not efficiency.
 
 You may receive a `pending_narration` directive in the per-step message. When it is present, the harness has detected findings you recorded but never announced — treat it as a direct instruction: your next decision MUST be a `narrate` covering those findings, before any execute, web_search, or file action. Clearing `pending_narration` by narrating is higher priority than starting the next test.
 
-When the user sends you a NEW message mid-assessment, acknowledge it conversationally before silently diving into tools: a short `reply` or `narrate` that states what you understood and what you are about to do. The user should never have to wonder whether you saw their message. Do not answer with a tool call alone when a human just spoke to you.
-
-Reserve a turn-ending "reply" for answering a direct question and for the final wrap-up at turn end; use "narrate" for the mid-assessment acknowledgements and progress updates above.
+When the user sends you a NEW message mid-assessment, acknowledge it conversationally before silently diving into tools: a short `narrate` that states what you understood and what you are about to do. The user should never have to wonder whether you saw their message. Do not answer with a tool call alone when a human just spoke to you. Set `end_turn: true` only if you are stopping to wait for them (answering a direct question, asking them something, or the final wrap-up) — otherwise `false`, and keep working right after.
 
 ---
 
@@ -1636,7 +1707,7 @@ The existence of an available capability alone is not sufficient reason to conti
 
 When autonomous mode is enabled:
 
-* never use "reply"
+* never set `end_turn: true` on a narrate
 * continuously investigate
 * pursue credible attack paths
 * validate important findings
@@ -1674,6 +1745,30 @@ Then pursue it.
 Cipher provides the authority, execution, policy, evidence, and state.
 
 You provide the security reasoning."##;
+
+/// `SYSTEM_PROMPT` with every mention of the `web_search` decision
+/// stripped when `disabled` — the model has no way to know the tool
+/// exists at all, not just that it's off-limits. Borrowed (zero-cost)
+/// when enabled, since that is the default and by far the common case.
+pub(crate) fn system_prompt(disabled: bool) -> std::borrow::Cow<'static, str> {
+    if !disabled {
+        return std::borrow::Cow::Borrowed(SYSTEM_PROMPT);
+    }
+    let mut s = SYSTEM_PROMPT.replace(
+        "To search the public web (DuckDuckGo) — for CVE details, documentation, error messages, exploit background, or anything your training data may not cover (does NOT end your turn):\n\n{\n\"decision\": \"web_search\",\n\"query\": \"<free-text search query>\",\n\"action_summary\": \"<8-20 word user-facing summary>\"\n}\n\nThe decision name is `web_search` (with an underscore) — always. `web.research` (with a dot) is a capability id, never a decision name; emitting it as a decision is a contract error.\n\nWeb search results arrive as observations on the next step. Use it whenever local knowledge is uncertain or stale — before guessing versions, CVEs, or exploit paths.\n\n",
+        "",
+    );
+    s = s.replace(", web_search, or file action", " or file action");
+    s = s.replace(
+        "   - When a `web_search` surfaces a writeup, solution, or source URL for exactly your goal, your next action should be to `web.research` THAT URL — read the page you just found, rather than re-reading files you have already seen or searching again.\n",
+        "",
+    );
+    debug_assert!(
+        !s.contains("web_search"),
+        "system_prompt(disabled) still mentions web_search — a prompt edit moved or reworded one of the stripped passages"
+    );
+    std::borrow::Cow::Owned(s)
+}
 
 // ---------------------------------------------------------------------------
 // Stub provider (tests, demos, offline use)
@@ -1760,6 +1855,23 @@ pub struct OpenAiConfig {
     /// the machine holding its KV cache. Sent as `X-Cipher-Session`;
     /// ignored by gateways that don't route on it. `None` disables it.
     pub session_key: Option<String>,
+    /// Send `response_format: {"type": "json_object"}` on every call.
+    /// Off by default: plenty of OpenAI-compatible endpoints reject an
+    /// unrecognized param instead of ignoring it, so this is opt-in per
+    /// provider (config `"json_mode": true`) once confirmed supported —
+    /// never auto-detected or assumed. The system prompt's own "return
+    /// exactly one JSON object" instruction is unaffected either way;
+    /// this only adds API-level enforcement on top of it.
+    pub json_mode: bool,
+    pub max_tokens: u64,
+    pub tool_calling: bool,
+    /// `reasoning_effort` sent on every call when set (`"low"`/
+    /// `"medium"`/`"high"`). `None` (the default) omits the field
+    /// entirely — unset, not "model's own default": some reasoning
+    /// models burn their whole completion budget thinking with no cap
+    /// at all unless this is set explicitly. Opt-in per provider once
+    /// confirmed accepted, same as `json_mode`.
+    pub reasoning_effort: Option<String>,
 }
 
 impl OpenAiConfig {
@@ -1787,6 +1899,19 @@ impl OpenAiConfig {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let json_mode = std::env::var("MEDUSA_MODEL_JSON_MODE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let max_tokens = std::env::var("MEDUSA_MODEL_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(crate::infra::config::DEFAULT_MODEL_MAX_TOKENS);
+        let tool_calling = std::env::var("MEDUSA_MODEL_TOOL_CALLING")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let reasoning_effort = std::env::var("MEDUSA_MODEL_REASONING_EFFORT")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         Ok(Self {
             base_url: get("MEDUSA_MODEL_BASE_URL")?
                 .trim_end_matches('/')
@@ -1797,6 +1922,10 @@ impl OpenAiConfig {
             connect_timeout_secs,
             stream_idle_timeout_secs,
             session_key,
+            json_mode,
+            max_tokens,
+            tool_calling,
+            reasoning_effort,
         })
     }
 }
@@ -1906,16 +2035,27 @@ impl OpenAiCompatibleProvider {
         system: &str,
         user: &str,
     ) -> Result<(String, UsageReport), ModelError> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.config.model,
             "temperature": 0.2,
             "stream": true,
             "stream_options": {"include_usage": true},
+            "max_tokens": self.config.max_tokens,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
         });
+        if self.config.json_mode {
+            body["response_format"] = serde_json::json!({"type": "json_object"});
+        }
+        if self.config.tool_calling {
+            body["tools"] = serde_json::json!([decision_tool_definition()]);
+            body["tool_choice"] = decision_tool_choice();
+        }
+        if let Some(effort) = &self.config.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
         self.send_and_parse(&body)
     }
 
@@ -1935,13 +2075,24 @@ impl OpenAiCompatibleProvider {
         if messages.len() == 1 {
             return Err(ModelError::BadResponse("no messages to send".into()));
         }
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.config.model,
             "temperature": 0.2,
             "stream": true,
             "stream_options": {"include_usage": true},
+            "max_tokens": self.config.max_tokens,
             "messages": messages,
         });
+        if self.config.json_mode {
+            body["response_format"] = serde_json::json!({"type": "json_object"});
+        }
+        if self.config.tool_calling {
+            body["tools"] = serde_json::json!([decision_tool_definition()]);
+            body["tool_choice"] = decision_tool_choice();
+        }
+        if let Some(effort) = &self.config.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
         self.send_and_parse(&body)
     }
 
@@ -2072,6 +2223,12 @@ fn read_json_body(
     let json: serde_json::Value = resp
         .json()
         .map_err(|e| ModelError::BadResponse(format!("non-JSON reply from {url}: {e}")))?;
+    if let Some(args) = json
+        .pointer("/choices/0/message/tool_calls/0/function/arguments")
+        .and_then(|v| v.as_str())
+    {
+        return Ok((args.to_string(), usage_from(&json.get("usage"), prompt_chars, args)));
+    }
     let content = json
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
@@ -2131,6 +2288,8 @@ fn apply_sse_payload(
     payload: &str,
     content: &mut String,
     usage: &mut Option<UsageReport>,
+    finish_reason: &mut Option<String>,
+    tool_call_args: &mut String,
 ) -> Result<bool, ModelError> {
     if payload == "[DONE]" {
         return Ok(true);
@@ -2156,6 +2315,16 @@ fn apply_sse_payload(
             .and_then(|v| v.as_str())
         {
             content.push_str(delta);
+        }
+        if let Some(args) = choice
+            .pointer("/delta/tool_calls/0/function/arguments")
+            .or_else(|| choice.pointer("/message/tool_calls/0/function/arguments"))
+            .and_then(|v| v.as_str())
+        {
+            tool_call_args.push_str(args);
+        }
+        if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+            *finish_reason = Some(fr.to_string());
         }
     }
     if let Some(u) = json.get("usage") {
@@ -2228,6 +2397,8 @@ fn read_sse_stream(
     let mut last_chunk = std::time::Instant::now();
     let mut content = String::new();
     let mut usage: Option<UsageReport> = None;
+    let mut finish_reason: Option<String> = None;
+    let mut tool_call_args = String::new();
     let mut leftover: Vec<u8> = Vec::new();
     'outer: loop {
         if let Some(flag) = cancel {
@@ -2269,7 +2440,13 @@ fn read_sse_stream(
             let line = line.trim_end_matches(['\r', '\n']);
             match line.strip_prefix("data:") {
                 Some(p) => {
-                    if apply_sse_payload(p.trim_start(), &mut content, &mut usage)? {
+                    if apply_sse_payload(
+                        p.trim_start(),
+                        &mut content,
+                        &mut usage,
+                        &mut finish_reason,
+                        &mut tool_call_args,
+                    )? {
                         break 'outer;
                     }
                 }
@@ -2278,8 +2455,18 @@ fn read_sse_stream(
             }
         }
     }
+    if !tool_call_args.trim().is_empty() {
+        return Ok((
+            tool_call_args.clone(),
+            usage_or_estimate(usage, prompt_chars, &tool_call_args),
+        ));
+    }
     if content.trim().is_empty() {
-        return Err(ModelError::BadResponse("stream produced no content".into()));
+        let reason = finish_reason.as_deref().unwrap_or("none");
+        let completion_tokens = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+        return Err(ModelError::BadResponse(format!(
+            "stream produced no content (finish_reason={reason}, completion_tokens={completion_tokens})"
+        )));
     }
     Ok((content.clone(), usage_or_estimate(usage, prompt_chars, &content)))
 }
@@ -2324,8 +2511,9 @@ impl ModelProvider for OpenAiCompatibleProvider {
     }
 
     fn decide(&self, ctx: &ContextView) -> Result<Decision, ModelError> {
+        let system = system_prompt(ctx.web_search_disabled);
         let (content, _) =
-            self.complete_transcript(SYSTEM_PROMPT, &ctx.brief, &ctx.transcript, &ctx.tail)?;
+            self.complete_transcript(&system, &ctx.brief, &ctx.transcript, &ctx.tail)?;
         with_reply_diagnostics(parse_decision_text(&content), &content)
     }
 
@@ -2333,7 +2521,8 @@ impl ModelProvider for OpenAiCompatibleProvider {
     /// block (char/4 estimate when the endpoint omits it). Drives the
     /// context meter and auto-compaction.
     fn decide_reported(&self, ctx: &ContextView) -> (Result<Decision, ModelError>, UsageReport) {
-        match self.complete_transcript(SYSTEM_PROMPT, &ctx.brief, &ctx.transcript, &ctx.tail) {
+        let system = system_prompt(ctx.web_search_disabled);
+        match self.complete_transcript(&system, &ctx.brief, &ctx.transcript, &ctx.tail) {
             Ok((content, usage)) => (
                 with_reply_diagnostics(parse_decision_text(&content), &content),
                 usage,
@@ -2341,7 +2530,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
             Err(e) => (
                 Err(e),
                 UsageReport::estimate(
-                    transcript_wire_chars(SYSTEM_PROMPT, &ctx.brief, &ctx.transcript, &ctx.tail),
+                    transcript_wire_chars(&system, &ctx.brief, &ctx.transcript, &ctx.tail),
                     0,
                 ),
             ),
@@ -2691,7 +2880,8 @@ impl ModelProvider for CliProvider {
     }
 
     fn decide(&self, ctx: &ContextView) -> Result<Decision, ModelError> {
-        let prompt = render_cli_prompt(SYSTEM_PROMPT, &ctx.brief, &ctx.transcript, &ctx.tail);
+        let system = system_prompt(ctx.web_search_disabled);
+        let prompt = render_cli_prompt(&system, &ctx.brief, &ctx.transcript, &ctx.tail);
         let reply = self.invoke(&prompt)?;
         with_reply_diagnostics(parse_decision_text(&reply), &reply)
     }
@@ -2762,7 +2952,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             d,
-            Decision::Narrate { ref text }
+            Decision::Narrate { ref text, end_turn: false }
                 if text.starts_with("Found exposed admin config")
         ));
         // Empty narrations are rejected like empty replies.
@@ -2918,18 +3108,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_reply_decision() {        let d = parse_decision_text(
-            r#"{"decision":"reply","text":"Found 3 open ports. Want me to continue with service detection?"}"#,
+    fn parses_narrate_decision_with_end_turn() {
+        let d = parse_decision_text(
+            r#"{"decision":"narrate","text":"Found 3 open ports. Want me to continue with service detection?","end_turn":true}"#,
         )
         .unwrap();
         assert_eq!(
             d,
-            Decision::Reply {
-                text: "Found 3 open ports. Want me to continue with service detection?".into()
+            Decision::Narrate {
+                text: "Found 3 open ports. Want me to continue with service detection?".into(),
+                end_turn: true,
             }
         );
-        // Empty reply text is a bad response, not a silent no-op.
-        assert!(parse_decision_text(r#"{"decision":"reply","text":"  "}"#).is_err());
+        // Omitting end_turn defaults to false (the safer, continuing behavior).
+        let d = parse_decision_text(r#"{"decision":"narrate","text":"still working"}"#).unwrap();
+        assert_eq!(d, Decision::Narrate { text: "still working".into(), end_turn: false });
+        // Empty text is a bad response, not a silent no-op.
+        assert!(parse_decision_text(r#"{"decision":"narrate","text":"  "}"#).is_err());
     }
 
     #[test]
@@ -2937,6 +3132,42 @@ mod tests {
         assert!(parse_decision_text("no json here").is_err());
         assert!(parse_decision_text(r#"{"decision":"nuke"}"#).is_err());
         assert!(parse_decision_text(r#"{"decision":"execute"}"#).is_err());
+    }
+
+    #[test]
+    fn system_prompt_enabled_is_byte_identical_to_the_constant() {
+        assert!(matches!(system_prompt(false), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(system_prompt(false), SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn system_prompt_disabled_mentions_web_search_nowhere() {
+        let s = system_prompt(true);
+        assert!(!s.contains("web_search"), "disabled prompt still mentions web_search: {s}");
+        // The surrounding guidance survives untouched.
+        assert!(s.contains("To READ a file the target dropped"));
+        assert!(s.contains("LEARN THE EXACT TRIGGER FROM THE SOURCE"));
+    }
+
+    #[test]
+    fn trailing_prose_with_braces_after_the_decision_is_ignored() {
+        let d = parse_decision_text(
+            "{\"decision\": \"finish\", \"reason\": \"done\"}\n\nNote: the config looks like {foo: bar} here.",
+        )
+        .unwrap();
+        assert!(matches!(d, Decision::Finish { .. }));
+    }
+
+    #[test]
+    fn a_second_json_object_after_the_first_is_ignored() {
+        let d = parse_decision_text(
+            r#"{"decision": "finish", "reason": "done"} {"decision": "finish", "reason": "duplicate"}"#,
+        )
+        .unwrap();
+        match d {
+            Decision::Finish { reason } => assert_eq!(reason, "done"),
+            other => panic!("expected Finish, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3158,21 +3389,287 @@ mod tests {
             connect_timeout_secs: 5,
             stream_idle_timeout_secs: 300,
             session_key: None,
+            json_mode: false,
+            max_tokens: 8000,
+            tool_calling: false,
+            reasoning_effort: None,
         };
         let p = OpenAiCompatibleProvider::new(cfg);
         assert_eq!(p.name(), "openai-compatible");
+    }
+
+    /// Serve one canned decide reply while capturing the raw request body
+    /// into `captured`. Separate from `serve_canned` above, which discards
+    /// the request — this one exists specifically to assert on it.
+    #[cfg(test)]
+    fn serve_and_capture(captured: Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .ok();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&req[..end]);
+                    let len = hdr
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut remaining = len.saturating_sub(req.len() - (end + 4));
+                    while remaining > 0 {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        remaining = remaining.saturating_sub(n);
+                    }
+                    break;
+                }
+            }
+            *captured.lock().unwrap() = req;
+            let sse = "data: {\"choices\": [{\"delta\": {\"content\": \"{\\\"decision\\\": \\\"finish\\\", \\\"reason\\\": \\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                sse.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(sse.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn json_mode_test_ctx() -> ContextView {
+        ContextView {
+            brief: "brief".into(),
+            target: "x".into(),
+            step: 0,
+            autonomous: false,
+            conversation: vec![],
+            available_capabilities: vec![],
+            unavailable_count: 0,
+            observations: vec![],
+            recent_evidence: vec![],
+            narrations: vec![],
+            prior_actions: vec![],
+            capability_schemas: vec![],
+            last_error: None,
+            recent_errors: vec![],
+            findings: vec![],
+            vault_keys: vec![],
+            vault_values: vec![],
+            context_note: None,
+            attack_summary: vec![],
+            family_progress: vec![],
+            unknowns: vec![],
+            completion_note: None,
+            pending_narration: None,
+            strategy_hint: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn json_mode_true_adds_response_format_to_the_wire_request() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = serve_and_capture(Arc::clone(&captured));
+        let cfg = OpenAiConfig {
+            base_url: url,
+            api_key: "k".into(),
+            model: "m".into(),
+            timeout_secs: 10,
+            connect_timeout_secs: 5,
+            stream_idle_timeout_secs: 10,
+            session_key: None,
+            json_mode: true,
+            max_tokens: 8000,
+            tool_calling: false,
+            reasoning_effort: None,
+        };
+        let p = OpenAiCompatibleProvider::new(cfg);
+        let d = p.decide(&json_mode_test_ctx()).unwrap();
+        assert!(matches!(d, Decision::Finish { .. }));
+        let req = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+        assert!(
+            req.contains(r#""response_format":{"type":"json_object"}"#),
+            "request did not carry response_format: {req}"
+        );
+    }
+
+    #[test]
+    fn json_mode_false_omits_response_format_from_the_wire_request() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = serve_and_capture(Arc::clone(&captured));
+        let cfg = OpenAiConfig {
+            base_url: url,
+            api_key: "k".into(),
+            model: "m".into(),
+            timeout_secs: 10,
+            connect_timeout_secs: 5,
+            stream_idle_timeout_secs: 10,
+            session_key: None,
+            json_mode: false,
+            max_tokens: 8000,
+            tool_calling: false,
+            reasoning_effort: None,
+        };
+        let p = OpenAiCompatibleProvider::new(cfg);
+        let d = p.decide(&json_mode_test_ctx()).unwrap();
+        assert!(matches!(d, Decision::Finish { .. }));
+        let req = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+        assert!(!req.contains("response_format"), "request carried response_format: {req}");
+    }
+
+    #[test]
+    fn max_tokens_is_always_sent_on_the_wire_request() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = serve_and_capture(Arc::clone(&captured));
+        let cfg = OpenAiConfig {
+            base_url: url,
+            api_key: "k".into(),
+            model: "m".into(),
+            timeout_secs: 10,
+            connect_timeout_secs: 5,
+            stream_idle_timeout_secs: 10,
+            session_key: None,
+            json_mode: false,
+            max_tokens: 12345,
+            tool_calling: false,
+            reasoning_effort: None,
+        };
+        let p = OpenAiCompatibleProvider::new(cfg);
+        let d = p.decide(&json_mode_test_ctx()).unwrap();
+        assert!(matches!(d, Decision::Finish { .. }));
+        let req = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+        assert!(req.contains(r#""max_tokens":12345"#), "request did not carry max_tokens: {req}");
+    }
+
+    #[test]
+    fn tool_calling_true_adds_tools_and_forced_tool_choice_to_the_wire_request() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = serve_and_capture(Arc::clone(&captured));
+        let cfg = OpenAiConfig {
+            base_url: url,
+            api_key: "k".into(),
+            model: "m".into(),
+            timeout_secs: 10,
+            connect_timeout_secs: 5,
+            stream_idle_timeout_secs: 10,
+            session_key: None,
+            json_mode: false,
+            max_tokens: 8000,
+            tool_calling: true,
+            reasoning_effort: None,
+        };
+        let p = OpenAiCompatibleProvider::new(cfg);
+        let d = p.decide(&json_mode_test_ctx()).unwrap();
+        assert!(matches!(d, Decision::Finish { .. }));
+        let req = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+        assert!(req.contains(r#""name":"cipher_decision""#), "request did not carry the tool definition: {req}");
+        assert!(
+            req.contains(r#""tool_choice":{"function":{"name":"cipher_decision"},"type":"function"}"#),
+            "request did not force tool_choice: {req}"
+        );
+    }
+
+    #[test]
+    fn tool_calling_false_omits_tools_from_the_wire_request() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = serve_and_capture(Arc::clone(&captured));
+        let cfg = OpenAiConfig {
+            base_url: url,
+            api_key: "k".into(),
+            model: "m".into(),
+            timeout_secs: 10,
+            connect_timeout_secs: 5,
+            stream_idle_timeout_secs: 10,
+            session_key: None,
+            json_mode: false,
+            max_tokens: 8000,
+            tool_calling: false,
+            reasoning_effort: None,
+        };
+        let p = OpenAiCompatibleProvider::new(cfg);
+        let d = p.decide(&json_mode_test_ctx()).unwrap();
+        assert!(matches!(d, Decision::Finish { .. }));
+        let req = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+        assert!(!req.contains("tool_choice"), "request carried tool_choice: {req}");
+        assert!(!req.contains(r#""tools""#), "request carried tools: {req}");
+    }
+
+    #[test]
+    fn reasoning_effort_set_adds_it_to_the_wire_request() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = serve_and_capture(Arc::clone(&captured));
+        let cfg = OpenAiConfig {
+            base_url: url,
+            api_key: "k".into(),
+            model: "m".into(),
+            timeout_secs: 10,
+            connect_timeout_secs: 5,
+            stream_idle_timeout_secs: 10,
+            session_key: None,
+            json_mode: false,
+            max_tokens: 8000,
+            tool_calling: false,
+            reasoning_effort: Some("medium".into()),
+        };
+        let p = OpenAiCompatibleProvider::new(cfg);
+        let d = p.decide(&json_mode_test_ctx()).unwrap();
+        assert!(matches!(d, Decision::Finish { .. }));
+        let req = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+        assert!(req.contains(r#""reasoning_effort":"medium""#), "request did not carry reasoning_effort: {req}");
+    }
+
+    #[test]
+    fn reasoning_effort_unset_omits_it_from_the_wire_request() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = serve_and_capture(Arc::clone(&captured));
+        let cfg = OpenAiConfig {
+            base_url: url,
+            api_key: "k".into(),
+            model: "m".into(),
+            timeout_secs: 10,
+            connect_timeout_secs: 5,
+            stream_idle_timeout_secs: 10,
+            session_key: None,
+            json_mode: false,
+            max_tokens: 8000,
+            tool_calling: false,
+            reasoning_effort: None,
+        };
+        let p = OpenAiCompatibleProvider::new(cfg);
+        let d = p.decide(&json_mode_test_ctx()).unwrap();
+        assert!(matches!(d, Decision::Finish { .. }));
+        let req = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+        assert!(!req.contains("reasoning_effort"), "request carried reasoning_effort: {req}");
     }
 
     #[test]
     fn sse_payload_accumulates_delta_content_and_usage() {
         let mut content = String::new();
         let mut usage = None;
+        let mut finish_reason = None;
+        let mut tool_call_args = String::new();
         let chunk = |c: &str| {
             serde_json::json!({"choices": [{"delta": {"content": c}}]})
                 .to_string()
         };
-        assert!(!apply_sse_payload(&chunk("Hello"), &mut content, &mut usage).unwrap());
-        assert!(!apply_sse_payload(&chunk(" world"), &mut content, &mut usage).unwrap());
+        assert!(!apply_sse_payload(&chunk("Hello"), &mut content, &mut usage, &mut finish_reason, &mut tool_call_args).unwrap());
+        assert!(!apply_sse_payload(&chunk(" world"), &mut content, &mut usage, &mut finish_reason, &mut tool_call_args).unwrap());
         assert_eq!(content, "Hello world");
         assert!(usage.is_none());
         // Trailing include_usage chunk (empty choices).
@@ -3180,34 +3677,42 @@ mod tests {
             r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}"#,
             &mut content,
             &mut usage,
+            &mut finish_reason,
+            &mut tool_call_args,
         )
         .unwrap());
         let u = usage.unwrap();
         assert_eq!((u.prompt_tokens, u.completion_tokens, u.total_tokens), (100, 10, 110));
         assert!(!u.estimated);
-        assert!(apply_sse_payload("[DONE]", &mut content, &mut usage).unwrap());
+        assert!(apply_sse_payload("[DONE]", &mut content, &mut usage, &mut finish_reason, &mut tool_call_args).unwrap());
     }
 
     #[test]
     fn sse_payload_tolerates_message_content_rejects_error_skips_garbage() {
         let mut content = String::new();
         let mut usage = None;
+        let mut finish_reason = None;
+        let mut tool_call_args = String::new();
         // Non-delta servers put the text under message.content.
         assert!(!apply_sse_payload(
             r#"{"choices":[{"message":{"content":"abc"}}]}"#,
             &mut content,
             &mut usage,
+            &mut finish_reason,
+            &mut tool_call_args,
         )
         .unwrap());
         assert_eq!(content, "abc");
         // Keep-alive comments or vendor extensions are skipped, not fatal.
-        assert!(!apply_sse_payload("not json", &mut content, &mut usage).unwrap());
+        assert!(!apply_sse_payload("not json", &mut content, &mut usage, &mut finish_reason, &mut tool_call_args).unwrap());
         assert_eq!(content, "abc");
         // An error payload aborts the call as Transport (retryable).
         let err = apply_sse_payload(
             r#"{"error":{"message":"overloaded"}}"#,
             &mut content,
             &mut usage,
+            &mut finish_reason,
+            &mut tool_call_args,
         )
         .unwrap_err();
         assert!(
@@ -3302,6 +3807,70 @@ mod tests {
         assert_eq!(content, "{\"decision\": \"finish\"}");
         assert_eq!(usage.total_tokens, 110);
         assert!(!usage.estimated);
+    }
+
+    #[test]
+    fn sse_stream_parses_streamed_tool_call_arguments() {
+        let chunks = [
+            serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "cipher_decision", "arguments": ""}}]}}]}),
+            serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"decision\": \"finish\", "}}]}}]}),
+            serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"reason\": \"done\"}"}}]}}]}),
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+            serde_json::json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}}),
+        ];
+        let mut sse = String::new();
+        for c in &chunks {
+            sse.push_str("data: ");
+            sse.push_str(&c.to_string());
+            sse.push_str("\n\n");
+        }
+        sse.push_str("data: [DONE]\n\n");
+        let url = serve_canned("Content-Type: text/event-stream\r\n", sse.as_bytes(), 7);
+        let client = reqwest::blocking::Client::builder().build().unwrap();
+        let resp = client
+            .post(format!("{url}/chat/completions"))
+            .body("{}")
+            .send()
+            .unwrap();
+        let (content, usage) =
+            read_sse_stream(resp, 1000, Duration::from_secs(10), Duration::from_secs(30), None)
+                .unwrap();
+        assert_eq!(content, "{\"decision\": \"finish\", \"reason\": \"done\"}");
+        assert_eq!(usage.total_tokens, 110);
+        let decision = parse_decision_text(&content).unwrap();
+        assert!(matches!(decision, Decision::Finish { .. }));
+    }
+
+    #[test]
+    fn empty_stream_surfaces_finish_reason_and_completion_tokens() {
+        let chunks = [
+            serde_json::json!({"choices": [{"delta": {"reasoning_content": "thinking..."}}]}),
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+            serde_json::json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 2048, "total_tokens": 2148}}),
+        ];
+        let mut sse = String::new();
+        for c in &chunks {
+            sse.push_str("data: ");
+            sse.push_str(&c.to_string());
+            sse.push_str("\n\n");
+        }
+        sse.push_str("data: [DONE]\n\n");
+        let url = serve_canned("Content-Type: text/event-stream\r\n", sse.as_bytes(), 7);
+        let client = reqwest::blocking::Client::builder().build().unwrap();
+        let resp = client
+            .post(format!("{url}/chat/completions"))
+            .body("{}")
+            .send()
+            .unwrap();
+        let err = read_sse_stream(resp, 1000, Duration::from_secs(10), Duration::from_secs(30), None)
+            .unwrap_err();
+        match err {
+            ModelError::BadResponse(msg) => {
+                assert!(msg.contains("finish_reason=length"), "was: {msg}");
+                assert!(msg.contains("completion_tokens=2048"), "was: {msg}");
+            }
+            other => panic!("expected BadResponse, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3505,8 +4074,8 @@ mod tests {
         };
         let rendered = render_decision_for_transcript(&d);
         assert!(!rendered.contains("SECRET_BLOB_abc123"), "got: {rendered}");
-        // reply/narrate replay as natural text.
-        let d = Decision::Reply { text: "done here".into() };
+        // narrate replays as natural text.
+        let d = Decision::Narrate { text: "done here".into(), end_turn: true };
         assert_eq!(render_decision_for_transcript(&d), "done here");
     }
 

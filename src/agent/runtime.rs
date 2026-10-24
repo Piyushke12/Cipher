@@ -72,9 +72,19 @@ pub struct InvestigationResult {
 
 /// External cancellation handle. Clone it into another thread / Ctrl-C
 /// handler and call `cancel()`; the loop observes it every iteration.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RuntimeHandle {
     cancelled: Arc<AtomicBool>,
+    web_search_enabled: Arc<AtomicBool>,
+}
+
+impl Default for RuntimeHandle {
+    fn default() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            web_search_enabled: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 impl RuntimeHandle {
@@ -99,6 +109,14 @@ impl RuntimeHandle {
     /// executor, which kills the in-flight child when this flips.
     pub fn flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancelled)
+    }
+
+    pub fn set_web_search_enabled(&self, enabled: bool) {
+        self.web_search_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn web_search_enabled(&self) -> bool {
+        self.web_search_enabled.load(Ordering::SeqCst)
     }
 }
 
@@ -465,6 +483,7 @@ impl<'a> AgentRuntime<'a> {
             // immediately instead of looking like thrash.
             steps_since_compact: 1_000_000,
             vault: None,
+            pending_retry_nudge: None,
         }
     }
 
@@ -480,6 +499,7 @@ impl<'a> AgentRuntime<'a> {
         // `{target}` slot — zap GUI, rizin REPL, …) can still make every
         // provider of a capability unusable. Advertising those lures the
         // model into guaranteed rejections.
+        let web_search_enabled = self.handle.web_search_enabled();
         let mut available: Vec<String> = env
             .available_capabilities()
             .into_iter()
@@ -489,6 +509,7 @@ impl<'a> AgentRuntime<'a> {
                     .iter()
                     .any(|p| p.capabilities().iter().any(|c| c == cap) && p.is_available(env))
             })
+            .filter(|cap| web_search_enabled || *cap != "web.research")
             .map(|s| s.to_string())
             .collect();
         available.sort();
@@ -515,13 +536,14 @@ impl<'a> AgentRuntime<'a> {
                 }
             })
             .collect();
-        let (view, report) = cm.build_view_with_schemas(
+        let (mut view, report) = cm.build_view_with_schemas(
             target,
             step,
             available,
             env.unavailable_capabilities().len(),
             capability_schemas,
         );
+        view.web_search_disabled = !web_search_enabled;
         if let Some(tracer) = self.tracer.borrow_mut().as_mut() {
             tracer(crate::infra::trace::TraceEntry::new(
                 step,
@@ -632,7 +654,7 @@ fn decision_kind(d: &super::model::Decision) -> &'static str {
         Execute { .. } => "execute",
         CreateHypothesis { .. } => "hypothesis",
         Finish { .. } => "finish",
-        Reply { .. } => "reply",
+        Narrate { end_turn: true, .. } => "reply",
         Narrate { .. } => "narrate",
         WebSearch { .. } => "web_search",
         FileRead { .. } => "file_read",
@@ -669,8 +691,8 @@ fn decision_trace_detail(d: &super::model::Decision) -> serde_json::Value {
             confidence,
         } => serde_json::json!({"statement_head": head(statement), "confidence": confidence}),
         Finish { reason } => serde_json::json!({"reason_len": reason.chars().count()}),
-        Reply { text } | Narrate { text } => {
-            serde_json::json!({"text_len": text.chars().count(), "text_head": head(text)})
+        Narrate { text, end_turn } => {
+            serde_json::json!({"text_len": text.chars().count(), "text_head": head(text), "end_turn": end_turn})
         }
         WebSearch { query, .. } => serde_json::json!({"query_len": query.chars().count()}),
         FileRead { path, grep, lines, .. } => serde_json::json!({
@@ -853,6 +875,15 @@ pub struct AgentSession<'r, 'a> {
     /// the first vault decision (vaults are per-target; an unscoped
     /// session has nowhere to store).
     vault: Option<VaultManager>,
+    /// One-shot amendment for the NEXT model call only, consumed
+    /// (`.take()`) the moment it's read — unlike `stage_model_note`,
+    /// which is deliberately deferred past the current step's retries
+    /// so transient errors keep a byte-identical, cache-friendly retry.
+    /// Set when a retry is NOT safe to repeat verbatim: a truncated
+    /// (`finish_reason: length`) reply means the same prompt is likely
+    /// to burn the same reasoning budget again, so this breaks the
+    /// identical-retry on purpose for that one case.
+    pending_retry_nudge: Option<String>,
     /// Consecutive completion denials. Caps gating loops: after
     /// MAX_FINISH_DENIES the proposal is accepted so a stubborn model
     /// cannot spin forever (termination safety; still surfaced via events).
@@ -1863,6 +1894,9 @@ impl<'r, 'a> AgentSession<'r, 'a> {
             let mut ctx = self
                 .rt
                 .context_view(&self.env, &target, self.step, &self.cm);
+            if let Some(nudge) = self.pending_retry_nudge.take() {
+                ctx.tail.push_str(&nudge);
+            }
             // Project authoritative state (attack graph, families, unknowns)
             // into the LLM view. ContextManager stays a pure selector.
             {
@@ -1977,10 +2011,7 @@ impl<'r, 'a> AgentSession<'r, 'a> {
                         // from its own prior outputs. Reply/Narrate travel
                         // as their natural text via add_narration later —
                         // pushing them here too would duplicate them.
-                        if !matches!(
-                            d,
-                            Decision::Reply { .. } | Decision::Narrate { .. }
-                        ) {
+                        if !matches!(d, Decision::Narrate { .. }) {
                             self.cm.push_assistant(
                                 super::model::render_decision_for_transcript(&d),
                             );
@@ -2131,6 +2162,18 @@ impl<'r, 'a> AgentSession<'r, 'a> {
                             ),
                             self.step,
                         );
+                        // A length-truncated reply (reasoning ate the whole
+                        // completion budget, zero actual content) is NOT
+                        // safe to retry verbatim: the same prompt is likely
+                        // to reproduce the same runaway reasoning. Amend
+                        // the immediate retry with a brevity directive
+                        // instead — a deliberate, one-shot exception to the
+                        // byte-identical-retry rule above.
+                        if e.contains("finish_reason=length") {
+                            self.pending_retry_nudge = Some(
+                                "\n\nRETRY DIRECTIVE: your last attempt ran out of its answer budget while still reasoning and produced nothing. Stop deliberating — decide now. Keep your reasoning brief and go straight to one concrete action or a short narrate; do not re-derive the whole strategy from scratch.".to_string(),
+                            );
+                        }
                         continue; // same step retried
                     }
                     Err(ModelError::MissingConfig(e)) => {
@@ -2253,10 +2296,10 @@ impl<'r, 'a> AgentSession<'r, 'a> {
                     self.persist_best_effort();
                     continue;
                 }
-                Decision::Reply { text } => {
+                Decision::Narrate { text, end_turn } if end_turn => {
                     // Autonomous runs have no user to answer: treat the
-                    // reply as narration, count it as a step (so a
-                    // reply-loop cannot spin forever) and keep driving.
+                    // end-turn narrate as a plain one, count it as a step
+                    // (so a reply-loop cannot spin forever) and keep driving.
                     self.trace(
                         crate::infra::trace::tag::DECISION_REPLY,
                         format!("reply ({} chars)", text.chars().count()),
@@ -2268,7 +2311,7 @@ impl<'r, 'a> AgentSession<'r, 'a> {
                     }
                     return DriveOutcome::Replied(text);
                 }
-                Decision::Narrate { text } => {
+                Decision::Narrate { text, .. } => {
                     // A verbal update that does NOT end the turn: tell
                     // the user what was found, then keep working. Costs a
                     // step so a narrate-loop cannot spin forever. The
@@ -2281,6 +2324,15 @@ impl<'r, 'a> AgentSession<'r, 'a> {
                         crate::infra::trace::tag::DECISION_NARRATE,
                         format!("narrate ({} chars)", text.chars().count()),
                         serde_json::json!({"text_len": text.chars().count()}),
+                    );
+                    self.step += 1;
+                }
+                Decision::WebSearch { query, reason } if !self.rt.handle.web_search_enabled() => {
+                    self.cm.set_last_error(Some("unknown decision `web_search`".into()));
+                    self.trace(
+                        crate::infra::trace::tag::DECISION_WEB_SEARCH,
+                        "web search blocked (disabled)".into(),
+                        serde_json::json!({"query_len": query.chars().count(), "reason_len": reason.chars().count(), "blocked": true}),
                     );
                     self.step += 1;
                 }
@@ -3733,8 +3785,9 @@ mod tests {
                 lines: None,
                 reason: "verify the write".into(),
             },
-            Decision::Reply {
+            Decision::Narrate {
                 text: "done".into(),
+                end_turn: true,
             },
         ]));
         let rt = AgentRuntime::new(model, &tools, &caps, &state);
@@ -3814,9 +3867,11 @@ mod tests {
             script: Mutex::new(vec![
                 Decision::Narrate {
                     text: "working on it".into(),
+                    end_turn: false,
                 },
-                Decision::Reply {
+                Decision::Narrate {
                     text: "done".into(),
+                    end_turn: true,
                 },
             ]),
             seen: Arc::clone(&seen),
@@ -3838,6 +3893,38 @@ mod tests {
             seen[2]
         );
         assert!(seen[2].contains("connection reset by peer"));
+    }
+
+    #[test]
+    fn length_truncated_reply_amends_the_immediate_retry_not_the_next_step() {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (tools, caps, state) = harness(&[]);
+        let model: Box<dyn ModelProvider> = Box::new(FlakyProvider {
+            failures_left: Mutex::new(1),
+            failure_text: "stream produced no content (finish_reason=length, completion_tokens=32000)".into(),
+            script: Mutex::new(vec![Decision::Narrate {
+                text: "done".into(),
+                end_turn: true,
+            }]),
+            seen: Arc::clone(&seen),
+        });
+        let rt = AgentRuntime::new(model, &tools, &caps, &state);
+        let mut sess = rt.session();
+        let outcome = sess.run_turn("go", &mut |_| {});
+        assert!(matches!(outcome, DriveOutcome::Replied(_)));
+        let seen = seen.lock().unwrap();
+        // fail, nudged retry (same step): 2 calls.
+        assert_eq!(seen.len(), 2);
+        // Unlike a transient error, THIS retry is deliberately not
+        // byte-identical: the nudge rides the very next attempt.
+        assert_ne!(seen[0], seen[1]);
+        assert!(
+            seen[1].contains("RETRY DIRECTIVE"),
+            "retry should carry the brevity nudge: {}",
+            seen[1]
+        );
+        assert!(!seen[0].contains("RETRY DIRECTIVE"));
     }
 
     #[test]
@@ -3902,8 +3989,9 @@ mod tests {
         let model: Box<dyn ModelProvider> = Box::new(FlakyProvider {
             failures_left: Mutex::new(1),
             failure_text: "https://gw/v1: status code 429: busy [retry_after=1s]".into(),
-            script: Mutex::new(vec![Decision::Reply {
+            script: Mutex::new(vec![Decision::Narrate {
                 text: "recovered".into(),
+                end_turn: true,
             }]),
             seen: Arc::new(Mutex::new(Vec::new())),
         });
@@ -3920,8 +4008,9 @@ mod tests {
     #[test]
     fn session_reply_ends_turn_and_persists_conversation() {
         let (tools, caps, state) = harness(&["nmap"]);
-        let model: Box<dyn ModelProvider> = Box::new(StubProvider::new(vec![Decision::Reply {
+        let model: Box<dyn ModelProvider> = Box::new(StubProvider::new(vec![Decision::Narrate {
             text: "Ready when you are.".into(),
+            end_turn: true,
         }]));
         let rt = AgentRuntime::new(model, &tools, &caps, &state);
         let mut sess = rt.session();
@@ -3993,8 +4082,9 @@ mod tests {
     fn autonomous_mode_treats_reply_as_step_and_continues() {
         let (tools, caps, state) = harness(&[]);
         let model: Box<dyn ModelProvider> = Box::new(StubProvider::new(vec![
-            Decision::Reply {
+            Decision::Narrate {
                 text: "narration".into(),
+                end_turn: true,
             },
             Decision::Finish {
                 reason: "wrapped up".into(),
@@ -4087,7 +4177,7 @@ mod tests {
         // The model narrates once, then finishes — so the turn ends on the
         // model's own terms, never because of the injected message.
         let model: Box<dyn ModelProvider> = Box::new(StubProvider::new(vec![
-            Decision::Narrate { text: "working".into() },
+            Decision::Narrate { text: "working".into(), end_turn: false },
             Decision::Finish { reason: "done".into() },
         ]));
         // Deliver exactly one mid-turn message, on the first drain only.
@@ -4228,10 +4318,12 @@ mod tests {
                     self.handle.cancel();
                     Ok(Decision::Narrate {
                         text: "working".into(),
+                        end_turn: false,
                     })
                 } else {
-                    Ok(Decision::Reply {
+                    Ok(Decision::Narrate {
                         text: "alive".into(),
+                        end_turn: true,
                     })
                 }
             }
@@ -4365,6 +4457,7 @@ mod tests {
             },
             Decision::Narrate {
                 text: "Found exposed admin configuration endpoint.".into(),
+                end_turn: false,
             },
             Decision::Execute {
                 capability: "http.probe".into(),
@@ -4396,6 +4489,72 @@ mod tests {
             .any(|n| n.starts_with("Found exposed admin")));
         // The turn did NOT end at the narration: both executes ran.
         assert_eq!(sess.cm.actions().len(), 2);
+    }
+
+    #[test]
+    fn web_search_disabled_hides_web_research_and_flags_the_view() {
+        let (tools, caps, state) = harness(&["medusa-research"]);
+        let model: Box<dyn ModelProvider> = Box::new(StubProvider::new(vec![]));
+        let rt = AgentRuntime::new(model, &tools, &caps, &state);
+        let sess = rt.session();
+        let enabled = rt.context_view(&sess.env, &Target::new("10.0.0.1"), sess.step, &sess.cm);
+        assert!(enabled.available_capabilities.contains(&"web.research".to_string()));
+        assert!(!enabled.web_search_disabled);
+
+        rt.handle.set_web_search_enabled(false);
+        let disabled = rt.context_view(&sess.env, &Target::new("10.0.0.1"), sess.step, &sess.cm);
+        assert!(!disabled.available_capabilities.contains(&"web.research".to_string()));
+        assert!(disabled.web_search_disabled);
+    }
+
+    #[test]
+    fn web_search_decision_is_blocked_generically_when_disabled() {
+        use std::sync::{Arc, Mutex};
+
+        struct Capturing {
+            inner: StubProvider,
+            views: Arc<Mutex<Vec<ContextView>>>,
+        }
+        impl ModelProvider for Capturing {
+            fn name(&self) -> &str {
+                "capturing"
+            }
+            fn decide(&self, ctx: &ContextView) -> Result<Decision, ModelError> {
+                self.views.lock().unwrap().push(ctx.clone());
+                self.inner.decide(ctx)
+            }
+            fn chat(&self, system: &str, user: &str) -> Result<String, ModelError> {
+                self.inner.chat(system, user)
+            }
+        }
+
+        let (tools, caps, state) = harness(&[]);
+        let views: Arc<Mutex<Vec<ContextView>>> = Arc::new(Mutex::new(Vec::new()));
+        let model = Capturing {
+            inner: StubProvider::new(vec![
+                Decision::WebSearch {
+                    query: "juice shop jwt bypass writeup".into(),
+                    reason: "find background".into(),
+                },
+                Decision::Finish {
+                    reason: "done".into(),
+                },
+            ]),
+            views: views.clone(),
+        };
+        let rt = AgentRuntime::new(Box::new(model), &tools, &caps, &state);
+        rt.handle.set_web_search_enabled(false);
+        let mut sess = rt.session();
+        let mut emitted: Vec<AgentEvent> = Vec::new();
+        sess.run_turn("assess 10.0.0.1", &mut |ev| emitted.push(ev));
+        assert!(!emitted.iter().any(|e| matches!(
+            e,
+            AgentEvent::ObservationAdded { summary } if summary.starts_with("web:")
+        )));
+
+        let seen = views.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "one view for the blocked web_search, one for finish");
+        assert!(seen[1].tail.contains("unknown decision `web_search`"), "tail was: {}", seen[1].tail);
     }
 
     #[test]
@@ -5688,6 +5847,7 @@ mod tests {
                 },
                 Decision::Narrate {
                     text: "progress".into(),
+                    end_turn: false,
                 },
                 Decision::Finish {
                     reason: "done".into(),

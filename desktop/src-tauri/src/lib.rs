@@ -476,9 +476,11 @@ fn spawn_worker(
     session_id: String,
     mut writer: SessionWriter,
     active: Arc<Mutex<Option<String>>>,
+    web_search_enabled: bool,
 ) -> SessionWorker {
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
     let handle = RuntimeHandle::default();
+    handle.set_web_search_enabled(web_search_enabled);
     let approval = Arc::new(AtomicBool::new(false));
     let gate: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
     let busy = Arc::new(AtomicBool::new(false));
@@ -717,6 +719,7 @@ async fn send_message(
     state: State<'_, AppState>,
     session_id: Option<String>,
     message: String,
+    web_search_enabled: Option<bool>,
 ) -> Result<String, String> {
     let env = env_async(&state).await?;
     // Resolve which session this message belongs to: the given id, else
@@ -751,6 +754,7 @@ async fn send_message(
             sid.clone(),
             writer,
             Arc::clone(&state.active),
+            web_search_enabled.unwrap_or(true),
         );
         state.workers.lock().unwrap().insert(sid.clone(), worker);
     }
@@ -885,6 +889,35 @@ fn cancel_assess(state: State<AppState>, session_id: Option<String>) -> Result<S
     } else {
         Ok("no active investigation".into())
     }
+}
+
+/// Enable/disable the web-search and web-research capabilities for one
+/// session: lets the model investigate the target directly instead of
+/// finding (or looking up) the answer online — per session, not global,
+/// so other open sessions are unaffected.
+#[tauri::command]
+fn set_web_search_enabled(
+    state: State<AppState>,
+    session_id: Option<String>,
+    enabled: bool,
+) -> Result<(), String> {
+    let id = session_id.or_else(|| state.active.lock().unwrap().clone());
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let workers = state.workers.lock().unwrap();
+    if let Some(w) = workers.get(&id) {
+        w.handle.set_web_search_enabled(enabled);
+        use medusa_lib::infra::trace::{tag, TraceEntry};
+        w.trace.lock().unwrap().append(&TraceEntry::new(
+            0,
+            "",
+            tag::SESSION_WEB_SEARCH_TOGGLED,
+            format!("web search {}", if enabled { "enabled" } else { "disabled" }),
+            serde_json::json!({"enabled": enabled}),
+        ));
+    }
+    Ok(())
 }
 
 /// Trace tail for the Trace drawer: last `max_lines` entries plus the
@@ -1240,6 +1273,7 @@ pub fn run() {
             set_active_session,
             approve,
             cancel_assess,
+            set_web_search_enabled,
             compact_session,
             refresh_tools,
             list_providers,

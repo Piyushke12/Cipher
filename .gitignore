@@ -16,3 +16,6 @@ target.invalid
 Thumbs.db
 
 /js_dump/
+
+# Nested opencode clone (separate repo, being adapted into a security agent)
+/opencode/

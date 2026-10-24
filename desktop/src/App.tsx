@@ -196,6 +196,10 @@ function draftKey(id: string | null): string {
   return id ?? "__new__";
 }
 
+function webSearchKey(id: string | null): string {
+  return `medusa-websearch-${id ?? "__new__"}`;
+}
+
 /** "Oct 2 14:32" label for the saved-session list. */
 function fmtDay(ts: number) {
   const d = new Date(ts);
@@ -248,6 +252,10 @@ export default function App() {
   const [provMenu, setProvMenu] = useState(false);
   const [phase, setPhase] = useState<"idle" | "wait" | "run" | "done">("idle");
   const [busy, setBusy] = useState(false);
+  // True while refresh_tools is scanning — drives the spinner on every
+  // "Refresh tools" button, since the scan can take several seconds and
+  // the toast alone (2.2s) disappears long before it's done.
+  const [toolsRefreshing, setToolsRefreshing] = useState(false);
   const [status, setStatus] = useState("");
   // True while a model (LLM) call is in flight — the working row shows
   // animated dots instead of text.
@@ -272,6 +280,7 @@ export default function App() {
   // Per-step duration attribution (LLM vs tool) on tool cards. Default
   // on; persisted across restarts.
   const [showDurations, setShowDurations] = useState(() => localStorage.getItem("medusa-durations") !== "0");
+  const [webSearchEnabled, setWebSearchEnabled] = useState(true);
   const [providers, setProviders] = useState<string[]>([]);
   const [obsCount, setObsCount] = useState(0);
   const [chat, setChat] = useState<ChatMsg[]>([]);
@@ -328,10 +337,10 @@ export default function App() {
   }, [tools]);
   const installed = useMemo(() => tools.filter((t) => t.installed), [tools]);
 
-  function showToast(m: string) {
+  function showToast(m: string, ms = 2200) {
     setToast(m);
     if (toastT.current) window.clearTimeout(toastT.current);
-    toastT.current = window.setTimeout(() => setToast(""), 2200);
+    toastT.current = window.setTimeout(() => setToast(""), ms);
   }
 
   // Update the most recent TOOL card in the stream immutably. Scans backwards
@@ -696,6 +705,7 @@ export default function App() {
       // the draft map is kept live (see the textarea's onChange), so
       // this is just picking it back up.
       setInput(drafts[draftKey(id)] ?? "");
+      setWebSearchEnabled(localStorage.getItem(webSearchKey(id)) !== "0");
       setSlash(false);
       // A background worker may still be mid-turn: restore the running
       // state so live events keep streaming and the composer shows it.
@@ -763,6 +773,14 @@ export default function App() {
     } catch (e) { showToast(String(e)); }
   }
 
+  function toggleWebSearch() {
+    const next = !webSearchEnabled;
+    setWebSearchEnabled(next);
+    localStorage.setItem(webSearchKey(curSession), next ? "1" : "0");
+    invoke("set_web_search_enabled", { session_id: curSession, enabled: next }).catch(() => {});
+    showToast(next ? "Web search enabled" : "Web search disabled — Cipher must investigate directly");
+  }
+
   async function handleUserText(v: string) {
     const text = v.trim();
     if (!text) return;
@@ -780,7 +798,7 @@ export default function App() {
     inModelWaitRef.current = false;
     setWaitNote(null);
     try {
-      const sid = await invoke<string>("send_message", { message: text });
+      const sid = await invoke<string>("send_message", { message: text, web_search_enabled: webSearchEnabled });
       if (sid && sid !== curSessionRef.current) { setCur(sid); reloadSessions(); }
     } catch (e) {
       setChat((c) => {
@@ -808,6 +826,8 @@ export default function App() {
     else showToast("Unknown command. Type / to see the list.");
   }
   async function doRefresh() {
+    if (toolsRefreshing) return;
+    setToolsRefreshing(true);
     showToast("Scanning tools…");
     try {
       const d = await invoke<DoctorInfo>("refresh_tools");
@@ -815,7 +835,13 @@ export default function App() {
       const t = await invoke<ToolInfo[]>("get_tools");
       setTools(t);
       showToast(`Rescanned ${t.length} tools`);
-    } catch { showToast("Refresh failed"); }
+    } catch (e) {
+      console.error("refresh_tools failed", e);
+      const msg = String(e);
+      showToast(`Refresh failed: ${msg.length > 140 ? msg.slice(0, 140) + "…" : msg}`, 5000);
+    } finally {
+      setToolsRefreshing(false);
+    }
   }
 
   /* ---------- coverage math (frontend, from live caps) ---------- */
@@ -878,10 +904,14 @@ export default function App() {
         className={`hh-toggle${showDurations ? " on" : ""}`}
         onClick={() => setShowDurations((v) => { localStorage.setItem("medusa-durations", v ? "0" : "1"); return !v; })}
         title="Show per-step durations (LLM vs tool) on tool cards"
-      ><Ic n="clock" s={13} />Timings</button><button className="btn sm" onClick={() => showToast("Report export opens here")}><Ic n="file" s={14} />Export report</button><button className="btn sm" onClick={() => setTraceOpen(true)} title="Per-session debug trace: every LLM call, tool invocation and harness reply"><Ic n="pulse" s={13} />Trace</button>{busy && <button className="btn sm" onClick={async () => { try { await invoke("cancel_assess"); } catch { /* ignore */ } setBusy(false); }}>Cancel</button>}</>)],
-    tools: [`Tools`, `${installed.length} ready on this machine`, (<button className="btn" onClick={doRefresh}><Ic n="refresh" s={15} />Refresh tools</button>)],
+      ><Ic n="clock" s={13} />Timings</button><button
+        className={`hh-toggle${webSearchEnabled ? " on" : ""}`}
+        onClick={toggleWebSearch}
+        title="When off, Cipher cannot use web search or fetch external pages — it must investigate the target directly instead of looking up answers or write-ups"
+      ><Ic n="search" s={13} />Web search</button><button className="btn sm" onClick={() => showToast("Report export opens here")}><Ic n="file" s={14} />Export report</button><button className="btn sm" onClick={() => setTraceOpen(true)} title="Per-session debug trace: every LLM call, tool invocation and harness reply"><Ic n="pulse" s={13} />Trace</button>{busy && <button className="btn sm" onClick={async () => { try { await invoke("cancel_assess"); } catch { /* ignore */ } setBusy(false); }}>Cancel</button>}</>)],
+    tools: [`Tools`, `${installed.length} ready on this machine`, (<button className="btn" onClick={doRefresh} disabled={toolsRefreshing}>{toolsRefreshing ? <span className="spin" style={{ width: 15, height: 15 }} /> : <Ic n="refresh" s={15} />}{toolsRefreshing ? "Scanning…" : "Refresh tools"}</button>)],
     coverage: [`Coverage`, `What Cipher can and can’t assess on this machine`, (<></>)],
-    doctor: [`Doctor`, `Why a tool or capability works, or doesn’t`, (<button className="btn" onClick={doRefresh}><Ic n="refresh" s={15} />Run again</button>)],
+    doctor: [`Doctor`, `Why a tool or capability works, or doesn’t`, (<button className="btn" onClick={doRefresh} disabled={toolsRefreshing}>{toolsRefreshing ? <span className="spin" style={{ width: 15, height: 15 }} /> : <Ic n="refresh" s={15} />}{toolsRefreshing ? "Scanning…" : "Run again"}</button>)],
   };
   // Single-view nav: the tool/coverage/doctor views stay reachable via
   // slash commands (/tools, /coverage, /doctor) and in-app links.
@@ -996,7 +1026,7 @@ export default function App() {
         </div>
         <div className="env-mini"><span>{installed.length}/{tools.length || "—"} tools · {Math.round(pCov * 100)}%</span><button className="linklike" onClick={() => setView("coverage")}>View</button></div>
         <div className="sfoot">
-          <button onClick={doRefresh}><span>Refresh tools</span><Ic n="refresh" s={17} /></button>
+          <button onClick={doRefresh} disabled={toolsRefreshing}><span>{toolsRefreshing ? "Scanning…" : "Refresh tools"}</span>{toolsRefreshing ? <span className="spin" style={{ width: 17, height: 17 }} /> : <Ic n="refresh" s={17} />}</button>
         </div>
       </aside>
       <main className="panel">
@@ -1021,7 +1051,7 @@ export default function App() {
         </div>
       </main>
 
-      {sel && <><div className="scrim on" onClick={() => setSel(null)} /><Drawer id={sel} onClose={() => setSel(null)} doRefresh={doRefresh} /></>}
+      {sel && <><div className="scrim on" onClick={() => setSel(null)} /><Drawer id={sel} onClose={() => setSel(null)} doRefresh={doRefresh} toolsRefreshing={toolsRefreshing} /></>}
       {approval && <ApprovalModal approval={approval} onChoose={chooseApproval} onDeny={denyApproval} customAns={customAns} setCustomAns={setCustomAns} onSendCustom={sendCustomAnswer} />}
       {traceOpen && curSession && <TraceDrawer sessionId={curSession} live={busy} onClose={() => setTraceOpen(false)} />}
       {sheet && <FirstRunSheet onDone={() => { localStorage.setItem("medusa-seen", "1"); setSheet(false); }} onTools={() => { localStorage.setItem("medusa-seen", "1"); setSheet(false); setView("tools"); }} />}
@@ -1358,7 +1388,7 @@ export default function App() {
         <div className="group-h" style={{ marginTop: 28 }}><h2>Issues to look at</h2><small>{d ? `${d.issues.length} found` : "scanning…"}</small></div>
         {d && d.issues.length === 0 && <div className="issue"><div><b>No issues</b><p>Everything Cipher needs is in place.</p></div></div>}
         {d?.issues.map((iss, i) => (
-          <div className="issue" key={i}><div><b>Issue {i + 1}</b><p>{iss}</p></div><button className="btn sm" onClick={doRefresh}>Refresh tools</button></div>
+          <div className="issue" key={i}><div><b>Issue {i + 1}</b><p>{iss}</p></div><button className="btn sm" onClick={doRefresh} disabled={toolsRefreshing}>{toolsRefreshing ? "Scanning…" : "Refresh tools"}</button></div>
         ))}
       </div>
     );
@@ -1475,7 +1505,7 @@ function catOf(t: { category: string }): string {
   return m[t.category] || "network";
 }
 
-function Drawer({ id, onClose, doRefresh }: { id: string; onClose: () => void; doRefresh: () => void }) {
+function Drawer({ id, onClose, doRefresh, toolsRefreshing }: { id: string; onClose: () => void; doRefresh: () => void; toolsRefreshing: boolean }) {
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [caps, setCaps] = useState<CapInfo[]>([]);
   useEffect(() => {
@@ -1514,7 +1544,7 @@ function Drawer({ id, onClose, doRefresh }: { id: string; onClose: () => void; d
                 <span className="mono" style={{ fontSize: 12.5, color: "var(--ink-2)" }}>{t.docs_url}</span>
                 <a className="btn sm" style={{ alignSelf: "flex-start", textDecoration: "none" }} href={`https://${t.docs_url}`} target="_blank" rel="noreferrer">Open documentation</a>
               </div>
-              <div style={{ marginTop: 14 }}><button className="btn" onClick={doRefresh}>Refresh tools</button></div>
+              <div style={{ marginTop: 14 }}><button className="btn" onClick={doRefresh} disabled={toolsRefreshing}>{toolsRefreshing ? "Scanning…" : "Refresh tools"}</button></div>
             </section>
           )}
         </div>

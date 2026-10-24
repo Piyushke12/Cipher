@@ -80,6 +80,14 @@ pub struct BuiltinProvider {
     /// Deliver the prompt on the harness's stdin instead of argv
     /// (dropping any `"{prompt}"` slots from `args`).
     pub stdin_prompt: bool,
+    /// Send `response_format: json_object` — see
+    /// [`crate::agent::model::OpenAiConfig::json_mode`]. `false` for
+    /// every builtin here: none has been confirmed to accept the param
+    /// (irrelevant for the CLI entries, which never go over HTTP).
+    pub json_mode: bool,
+    pub max_tokens: Option<u64>,
+    pub tool_calling: bool,
+    pub reasoning_effort: Option<&'static str>,
 }
 
 pub const BUILTIN_PROVIDERS: &[BuiltinProvider] = &[
@@ -91,6 +99,10 @@ pub const BUILTIN_PROVIDERS: &[BuiltinProvider] = &[
         command: None,
         args: None,
         stdin_prompt: false,
+        json_mode: false,
+        max_tokens: None,
+        tool_calling: false,
+        reasoning_effort: None,
     },
     // Anthropic Claude via its OpenAI-compatible endpoint
     // (`{base}/chat/completions` with a Bearer key — the same wire
@@ -105,6 +117,10 @@ pub const BUILTIN_PROVIDERS: &[BuiltinProvider] = &[
         command: None,
         args: None,
         stdin_prompt: false,
+        json_mode: false,
+        max_tokens: None,
+        tool_calling: false,
+        reasoning_effort: None,
     },
     // Claude Code CLI: uses the subscription login (`claude login`),
     // not API credits. One-shot `-p` invocation per model call, prompt
@@ -117,6 +133,10 @@ pub const BUILTIN_PROVIDERS: &[BuiltinProvider] = &[
         command: Some("claude"),
         args: Some(&["-p", "{prompt}"]),
         stdin_prompt: true,
+        json_mode: false,
+        max_tokens: None,
+        tool_calling: false,
+        reasoning_effort: None,
     },
     // opencode CLI, same one-shot shape (`opencode run`, prompt on
     // stdin). Authenticates via its own `opencode auth` setup.
@@ -128,6 +148,10 @@ pub const BUILTIN_PROVIDERS: &[BuiltinProvider] = &[
         command: Some("opencode"),
         args: Some(&["run", "{prompt}"]),
         stdin_prompt: true,
+        json_mode: false,
+        max_tokens: None,
+        tool_calling: false,
+        reasoning_effort: None,
     },
 ];
 
@@ -170,6 +194,17 @@ pub struct ModelFileConfig {
     /// Windows (command lines cap at ~32K chars — `os error 206`).
     #[serde(default)]
     pub stdin_prompt: Option<bool>,
+    /// Send `response_format: {"type": "json_object"}` on every call —
+    /// see [`crate::agent::model::OpenAiConfig::json_mode`]. Opt-in only;
+    /// set this once you've confirmed the endpoint accepts the param.
+    #[serde(default)]
+    pub json_mode: Option<bool>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub tool_calling: Option<bool>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// One named provider entry in the config file (custom gateways).
@@ -206,6 +241,16 @@ pub struct ProviderFileConfig {
     /// [`ModelFileConfig::stdin_prompt`].
     #[serde(default)]
     pub stdin_prompt: Option<bool>,
+    /// Send `response_format: json_object` — see
+    /// [`ModelFileConfig::json_mode`].
+    #[serde(default)]
+    pub json_mode: Option<bool>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub tool_calling: Option<bool>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// A resolved local-harness backend: what to spawn per model call.
@@ -349,6 +394,8 @@ pub const DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 /// each time. Capped at the overall timeout at resolution.
 pub const DEFAULT_MODEL_CONNECT_TIMEOUT_SECS: u64 = 5;
 
+pub const DEFAULT_MODEL_MAX_TOKENS: u64 = 32000;
+
 pub fn resolve_with(
     file: &CipherConfig,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -466,6 +513,10 @@ pub fn resolve_selection(
     let mut p_timeout: Option<u64> = None;
     let mut p_connect_timeout: Option<u64> = None;
     let mut p_stream_idle_timeout: Option<u64> = None;
+    let mut p_json_mode: Option<bool> = None;
+    let mut p_max_tokens: Option<u64> = None;
+    let mut p_tool_calling: Option<bool> = None;
+    let mut p_reasoning_effort: Option<String> = None;
     if selected.is_some() {
         p_base = custom
             .and_then(|c| c.base_url.clone())
@@ -502,6 +553,18 @@ pub fn resolve_selection(
         p_timeout = custom.and_then(|c| c.timeout_secs);
         p_connect_timeout = custom.and_then(|c| c.connect_timeout_secs);
         p_stream_idle_timeout = custom.and_then(|c| c.stream_idle_timeout_secs);
+        p_json_mode = custom
+            .and_then(|c| c.json_mode)
+            .or_else(|| builtin.map(|b| b.json_mode));
+        p_max_tokens = custom
+            .and_then(|c| c.max_tokens)
+            .or_else(|| builtin.and_then(|b| b.max_tokens));
+        p_tool_calling = custom
+            .and_then(|c| c.tool_calling)
+            .or_else(|| builtin.map(|b| b.tool_calling));
+        p_reasoning_effort = custom
+            .and_then(|c| c.reasoning_effort.clone())
+            .or_else(|| builtin.and_then(|b| b.reasoning_effort.map(str::to_string)));
     }
 
     // Field precedence: MEDUSA_MODEL_* env > selected provider > model block.
@@ -551,6 +614,27 @@ pub fn resolve_selection(
         .or(file.model.stream_idle_timeout_secs)
         .unwrap_or(DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_SECS)
         .min(timeout_secs);
+    // Same precedence chain as the other fields; env wins so a provider's
+    // default can be overridden for one-off testing without editing the
+    // config file.
+    let json_mode = lookup("MEDUSA_MODEL_JSON_MODE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .or(p_json_mode)
+        .or(file.model.json_mode)
+        .unwrap_or(false);
+    let max_tokens = lookup("MEDUSA_MODEL_MAX_TOKENS")
+        .and_then(|v| v.parse().ok())
+        .or(p_max_tokens)
+        .or(file.model.max_tokens)
+        .unwrap_or(DEFAULT_MODEL_MAX_TOKENS);
+    let tool_calling = lookup("MEDUSA_MODEL_TOOL_CALLING")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .or(p_tool_calling)
+        .or(file.model.tool_calling)
+        .unwrap_or(false);
+    let reasoning_effort = nonempty(lookup("MEDUSA_MODEL_REASONING_EFFORT"))
+        .or(p_reasoning_effort)
+        .or(file.model.reasoning_effort.clone());
     Ok(ModelBackend::Http(OpenAiConfig {
         base_url,
         api_key,
@@ -562,6 +646,10 @@ pub fn resolve_selection(
         // (`set_session_key`), not from config — a config file cannot
         // know session ids. `from_env` honors MEDUSA_MODEL_SESSION_KEY.
         session_key: None,
+        json_mode,
+        max_tokens,
+        tool_calling,
+        reasoning_effort,
     }))
 }
 
@@ -766,6 +854,10 @@ mod tests {
                 command: None,
                 args: None,
                 stdin_prompt: None,
+                json_mode: None,
+                max_tokens: None,
+                tool_calling: None,
+                reasoning_effort: None,
             },
             ..CipherConfig::default()
         };
@@ -794,6 +886,10 @@ mod tests {
                 command: None,
                 args: None,
                 stdin_prompt: None,
+                json_mode: None,
+                max_tokens: None,
+                tool_calling: None,
+                reasoning_effort: None,
             },
             ..CipherConfig::default()
         };
@@ -978,6 +1074,77 @@ mod tests {
         let cfg = cli(&file, &env);
         assert!(!cfg.stdin_prompt);
         assert!(!builtin_provider("nvidia").unwrap().stdin_prompt);
+    }
+
+    #[test]
+    fn json_mode_defaults_off_and_is_opt_in_per_provider() {
+        let env = HashMap::new();
+        // Absent flag: never send response_format — the compatibility
+        // default every existing provider relies on.
+        let file: CipherConfig = serde_json::from_str(
+            r#"{"provider":"local","providers":{"local":{"base_url":"https://gw/v1","api_key":"k","model":"m"}}}"#,
+        )
+        .unwrap();
+        assert!(!http(&file, &env).json_mode);
+
+        // Opted in on the provider entry.
+        let file: CipherConfig = serde_json::from_str(
+            r#"{"provider":"local","providers":{"local":{"base_url":"https://gw/v1","api_key":"k","model":"m","json_mode":true}}}"#,
+        )
+        .unwrap();
+        assert!(http(&file, &env).json_mode);
+    }
+
+    #[test]
+    fn json_mode_env_overrides_provider_entry() {
+        let file: CipherConfig = serde_json::from_str(
+            r#"{"provider":"local","providers":{"local":{"base_url":"https://gw/v1","api_key":"k","model":"m","json_mode":true}}}"#,
+        )
+        .unwrap();
+        let env: HashMap<&str, &str> = [("MEDUSA_MODEL_JSON_MODE", "false")].into_iter().collect();
+        assert!(!http(&file, &env).json_mode);
+    }
+
+    #[test]
+    fn tool_calling_defaults_off_and_is_opt_in_per_provider() {
+        let env = HashMap::new();
+        let file: CipherConfig = serde_json::from_str(
+            r#"{"provider":"local","providers":{"local":{"base_url":"https://gw/v1","api_key":"k","model":"m"}}}"#,
+        )
+        .unwrap();
+        assert!(!http(&file, &env).tool_calling);
+
+        let file: CipherConfig = serde_json::from_str(
+            r#"{"provider":"local","providers":{"local":{"base_url":"https://gw/v1","api_key":"k","model":"m","tool_calling":true}}}"#,
+        )
+        .unwrap();
+        assert!(http(&file, &env).tool_calling);
+    }
+
+    #[test]
+    fn reasoning_effort_defaults_unset_and_is_opt_in_per_provider() {
+        let env = HashMap::new();
+        let file: CipherConfig = serde_json::from_str(
+            r#"{"provider":"local","providers":{"local":{"base_url":"https://gw/v1","api_key":"k","model":"m"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(http(&file, &env).reasoning_effort, None);
+
+        let file: CipherConfig = serde_json::from_str(
+            r#"{"provider":"local","providers":{"local":{"base_url":"https://gw/v1","api_key":"k","model":"m","reasoning_effort":"medium"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(http(&file, &env).reasoning_effort, Some("medium".to_string()));
+    }
+
+    #[test]
+    fn reasoning_effort_env_overrides_provider_entry() {
+        let file: CipherConfig = serde_json::from_str(
+            r#"{"provider":"local","providers":{"local":{"base_url":"https://gw/v1","api_key":"k","model":"m","reasoning_effort":"medium"}}}"#,
+        )
+        .unwrap();
+        let env: HashMap<&str, &str> = [("MEDUSA_MODEL_REASONING_EFFORT", "low")].into_iter().collect();
+        assert_eq!(http(&file, &env).reasoning_effort, Some("low".to_string()));
     }
 
     #[test]
