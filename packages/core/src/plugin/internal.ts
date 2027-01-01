@@ -89,9 +89,11 @@ import { WellKnown } from "../wellknown.js"
 import { WriteTool } from "../tool/plugin/write.js"
 import { AsnmapTool } from "../tool/plugin/security/asnmap.js"
 import { BrowserTool } from "../tool/plugin/security/browser.js"
+import { CoverageTool } from "../tool/plugin/security/coverage.js"
 import { DnsxTool } from "../tool/plugin/security/dnsx.js"
 import { ExiftoolTool } from "../tool/plugin/security/exiftool.js"
 import { FfufTool } from "../tool/plugin/security/ffuf.js"
+import { FindingTool } from "../tool/plugin/security/finding.js"
 import { GitleaksTool } from "../tool/plugin/security/gitleaks.js"
 import { GrypeTool } from "../tool/plugin/security/grype.js"
 import { HttpTool } from "../tool/plugin/security/http.js"
@@ -122,6 +124,7 @@ import { AgentPlugin } from "./agent.js"
 import BrowserPlugin from "@opencode/plugin-browser"
 import { CommandPlugin } from "./command.js"
 import { IdentityPlugin } from "./identity.js"
+import { SecurityCheckpointPlugin } from "./security-checkpoint.js"
 import { PlanPlugin } from "./plan.js"
 import { ModelsDevPlugin } from "./models-dev.js"
 import { McpCodeModeDefaultsPlugin } from "./mcp-codemode-defaults.js"
@@ -265,6 +268,7 @@ const pre = [
   ...OptimizePlugin.Plugins,
   VerbosityPlugin.Plugin,
   IdentityPlugin.Plugin,
+  SecurityCheckpointPlugin.Plugin,
   EditTool.Plugin,
   GlobTool.Plugin,
   GrepTool.Plugin,
@@ -284,9 +288,11 @@ const pre = [
   // same leaf pattern as the tools above (resolve binary -> permission.assert -> spawn -> report).
   AsnmapTool.Plugin,
   BrowserTool.Plugin,
+  CoverageTool.Plugin,
   DnsxTool.Plugin,
   ExiftoolTool.Plugin,
   FfufTool.Plugin,
+  FindingTool.Plugin,
   GitleaksTool.Plugin,
   GrypeTool.Plugin,
   HttpTool.Plugin,
