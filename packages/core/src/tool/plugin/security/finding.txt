@@ -1,0 +1,11 @@
+Record findings for this assessment, each with a status and (when confirmed) a deterministic reproduction that proves it without you.
+
+- `hypothesis`: suspected but not yet proven - a scanner hit, a pattern that looks exploitable, something you haven't validated yet. Never report a hypothesis as fact in your messages to the user.
+- `confirmed`: proven. Requires `repro` (the exact request - method, url, headers, body) and `expected` (what the response must show: a status code, text the body must contain or must not contain, or a minimum response time for a timing-based finding). These two fields are replayed automatically to verify the finding before the assessment is allowed to end - if the reproduction doesn't actually hold, it will be rejected back to you.
+- `blocked`: investigated but could not be confirmed or exploited further - say why in `evidence`.
+
+Set `opensSurface` whenever this finding grants something beyond itself: a credential, a role, a reachable internal resource, a different identity, access to another component. State exactly what it newly reaches. If you set it, go investigate that surface (with the `coverage` tool) before considering the assessment done - an access-granting finding without a follow-up is treated as unfinished, not complete.
+
+- Send the full list on every call; it replaces the previous one.
+- Only call it when findings actually change.
+- `evidence` should point to what you already observed in this conversation, not restate it all.

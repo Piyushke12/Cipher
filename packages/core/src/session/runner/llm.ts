@@ -3,6 +3,8 @@ export * as SessionRunnerLLM from "./llm.js"
 import { Message } from "@opencode/ai"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
+import { HttpClient } from "effect/http"
+import { httpClient } from "@opencode/util/effect/app-node-platform"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
@@ -29,6 +31,7 @@ import { SessionRunnerRetry } from "./retry.js"
 import { SessionStep } from "./step.js"
 import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
+import { CompletionGate } from "./completion-gate.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
 
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
@@ -50,8 +53,11 @@ const layer = Layer.effect(
     const plugins = yield* Plugin.Service
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
+    const http = yield* HttpClient.HttpClient
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
+    // How many times the completion gate has forced this Session to keep going, past MAX_REJECTIONS it backs off.
+    const gateRejections = new Map<SessionSchema.ID, number>()
 
     const drain = Effect.fn("SessionRunner.drain")(function* (input: Parameters<Interface["drain"]>[0]) {
       const sessionID = input.sessionID
@@ -274,12 +280,26 @@ const layer = Layer.effect(
         })
         const completed = yield* SessionStep.Outcome.$match(outcome, {
           Completed: Effect.fnUntraced(function* (outcome) {
+            if (outcome.needsContinuation) return true
+
+            const messages = yield* store.context(sessionID)
+            const unresolved = yield* CompletionGate.check(messages, http)
+            const rejections = gateRejections.get(sessionID) ?? 0
+            if (unresolved.length > 0 && rejections < CompletionGate.MAX_REJECTIONS) {
+              gateRejections.set(sessionID, rejections + 1)
+              yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CompletionGate.describe(unresolved) })
+              assistantMessageID = SessionMessage.ID.create()
+              return true
+            }
+            if (unresolved.length > 0)
+              yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CompletionGate.describeExhausted(unresolved) })
+            gateRejections.delete(sessionID)
+
             // The Session is about to go idle, which leaves the background summary time to finish.
-            if (!outcome.needsContinuation)
-              yield* compaction.precompute(
-                store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
-              )
-            return outcome.needsContinuation
+            yield* compaction.precompute(
+              store.context(sessionID).pipe(Effect.map((loadedMessages) => ({ ...loaded, messages: loadedMessages }))),
+            )
+            return false
           }),
           Retry: (outcome) =>
             retry.wait({
@@ -403,6 +423,7 @@ export const node = makeLocationNode({
   deps: [
     Bus.node,
     LocationLifecycle.node,
+    httpClient,
     llmClient,
     SessionContext.node,
     SessionModelTransport.node,

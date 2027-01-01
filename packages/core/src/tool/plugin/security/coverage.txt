@@ -1,0 +1,12 @@
+Record the attack-surface inventory for this assessment: every endpoint, parameter, host, or other item discovered, with its disposition.
+
+Use it as a coverage ledger, not a scratchpad. Every item you discover gets an entry; every entry gets a real disposition before you move on from that area:
+- `untested`: found it, haven't tried anything yet.
+- `tested-clean`: tried it, found nothing.
+- `confirmed-vulnerable`: a real issue - record the details with the `finding` tool too.
+- `blocked-by-defense`: testing was attempted but a defense (WAF, rate limit, auth) stopped it.
+- `not-reached`: known to exist but not reached this session (e.g. out of scope, or deprioritized).
+
+- Send the full list on every call; it replaces the previous one.
+- Only call it when the ledger actually changes.
+- An item left as `untested` is an open question, not a conclusion. Don't let "I tried a few paths" count as `tested-clean` for a class of endpoint you didn't systematically cover.
